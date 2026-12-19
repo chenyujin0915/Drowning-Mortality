@@ -1,0 +1,139 @@
+---
+title: "Step 1. NVSS and PEP data preparation"
+output: html_document
+---
+
+```{r dm01-files, cache=FALSE}
+raw_dir <- file.path("data", "raw")
+out_dir <- file.path("data", "clean")
+years <- 2018:2025
+ages <- 1:19
+# Race codes 01 and 02 denote White alone and Black alone, respectively.
+races <- c("NHWA", "NHBA")
+sexes <- c("Male", "Female")
+settings <- c(W65 = "bathtub", W66 = "bathtub", W67 = "pool", W68 = "pool",
+              W69 = "natural", W70 = "natural", W73 = "other", W74 = "unspecified",
+              V90 = "transport", V92 = "transport")
+main_settings <- setdiff(unique(settings), "transport")
+
+files <- list.files(raw_dir, recursive = TRUE, full.names = TRUE)
+locate <- function(stem, ext = "") {
+  hit <- files[tolower(basename(files)) %in% tolower(paste0(stem, ext))]
+  if (length(hit) != 1L) stop("Expected one file for ", stem)
+  hit
+}
+nvss <- vapply(sprintf("Mort%dUS.PubUse.txt", years), locate, character(1))
+pep <- vapply(sprintf("NC-EST-ALLDATA-R-File%02d", years %% 100),
+              locate, character(1), ext = c("", ".csv"))
+```
+
+```{r dm01-nvss, cache=FALSE}
+read_nvss <- function(path, yr) {
+  con <- file(path, "rb")
+  on.exit(close(con))
+  counts <- c(records = 0, residents = 0, ages_1_19 = 0)
+  blocks <- list()
+  repeat {
+    x <- readLines(con, n = 100000L, warn = FALSE)
+    if (!length(x)) break
+    res <- substr(x, 20, 20)
+    stopifnot(all(nchar(x, type = "bytes") >= 490L),
+              all(substr(x, 102, 105) == yr), all(res %in% 1:4))
+    n <- length(x)
+    x <- x[res != "4"]
+    nr <- length(x)
+    # The leading 1 denotes age in completed years.
+    x <- x[substr(x, 70, 73) %in% sprintf("1%03d", ages)]
+    counts <- counts + c(n, nr, length(x))
+    x <- x[substr(x, 146, 148) %in% names(settings)]
+    if (length(x)) blocks[[length(blocks) + 1L]] <- x
+  }
+  x <- unlist(blocks, use.names = FALSE)
+  if (!length(x)) stop("No eligible causes in ", yr)
+  d <- data.frame(year = yr, age = as.integer(substr(x, 71, 73)),
+                  sex = unname(c(M = "Male", F = "Female")[substr(x, 69, 69)]),
+                  origin = substr(x, 484, 486), race_code = substr(x, 489, 490),
+                  ucod = trimws(substr(x, 146, 149)))
+  d$setting <- unname(settings[substr(d$ucod, 1, 3)])
+  # Hispanic origin code 100 identifies non-Hispanic decedents.
+  d$race <- ifelse(d$origin == "100", races[match(d$race_code, c("01", "02"))],
+                   NA_character_)
+  stopifnot(!anyNA(d$sex), !anyNA(d$setting))
+  list(cases = d, flow = data.frame(year = yr, as.list(counts)))
+}
+
+mort <- Map(read_nvss, unname(nvss), years)
+cases <- do.call(rbind, lapply(mort, "[[", "cases"))
+flow <- do.call(rbind, lapply(mort, "[[", "flow"))
+```
+
+```{r dm01-pep}
+read_pep <- function(path, yr) {
+  p <- read.csv(path, stringsAsFactors = FALSE, check.names = FALSE)
+  names(p) <- toupper(names(p))
+  cols <- as.vector(outer(c("TOT", races), toupper(sexes), paste, sep = "_"))
+  stopifnot(all(c("YEAR", "MONTH", "AGE", "UNIVERSE", cols) %in% names(p)),
+            all(p$YEAR == yr), all(p$UNIVERSE == "R"))
+  p <- p[p$MONTH == 7 & p$AGE %in% ages, ]
+  stopifnot(identical(sort(as.integer(p$AGE)), ages), !anyNA(p[cols]),
+            all(vapply(p[cols], is.numeric, logical(1))), all(p[cols] > 0))
+  do.call(rbind, lapply(sexes, function(s) {
+    pop <- p[paste0(c("TOT", races), "_", toupper(s))]
+    names(pop) <- c("us_pop", races)
+    data.frame(year = yr, age = p$AGE, sex = s, pop)
+  }))
+}
+
+standard <- do.call(rbind, Map(read_pep, unname(pep), years))
+rownames(standard) <- NULL
+rownames(flow) <- NULL
+stopifnot(all(rowSums(standard[races]) <= standard$us_pop))
+strata <- c("year", "age", "sex")
+population <- do.call(rbind, lapply(races, function(r) {
+  data.frame(standard[strata], race = r, person_years = standard[[r]])
+}))
+# Keep the full US population separate for direct standardisation.
+standard <- standard[c(strata, "us_pop")]
+```
+
+```{r dm01-match}
+# Keep one denominator per stratum and separate counts by setting.
+key <- c(strata, "race")
+eligible <- cases[!is.na(cases$race), ]
+panel <- population
+panel$cell <- seq_len(nrow(panel))
+stopifnot(!anyDuplicated(panel[key]), !anyDuplicated(standard[strata]))
+matched <- merge(eligible, panel[c(key, "cell")], by = key, all.x = TRUE)
+stopifnot(nrow(matched) == nrow(eligible), !anyNA(matched$cell))
+for (s in unique(settings)) {
+  panel[[s]] <- tabulate(matched$cell[matched$setting == s], nbins = nrow(panel))
+}
+panel$cell <- NULL
+panel$race <- factor(panel$race, levels = races)
+panel$deaths <- rowSums(panel[main_settings])
+panel$age_group <- cut(panel$age, c(0, 4, 9, 14, 19),
+                       labels = c("1-4", "5-9", "10-14", "15-19"))
+stopifnot(!anyNA(panel), sum(panel$deaths + panel$transport) == nrow(eligible),
+          sum(panel$deaths) == sum(eligible$setting %in% main_settings))
+```
+
+```{r dm01-save}
+# Nested counts for the sample flow. Transport deaths enter sensitivity analyses only.
+w <- cases$setting %in% main_settings
+annual <- function(keep) tabulate(match(cases$year[keep], flow$year), nbins = nrow(flow))
+flow$w_1_19 <- annual(w)
+flow$w_5_19 <- annual(w & cases$age >= 5)
+flow$main <- annual(w & cases$age >= 5 & !is.na(cases$race))
+flow$transport_5_19 <- annual(!w & cases$age >= 5 & !is.na(cases$race))
+flow$nvss_file <- basename(nvss)
+flow$pep_file <- basename(pep)
+main <- subset(panel, age >= 5)
+check <- aggregate(cbind(deaths, transport) ~ year, main, sum)
+stopifnot(all(flow$year == check$year), all(flow$main == check$deaths),
+          all(flow$transport_5_19 == check$transport))
+clean <- list(panel = panel, standard = standard, flow = flow, settings = settings)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+saveRDS(clean, file.path(out_dir, "drowning_clean.rds"))
+print(flow[vapply(flow, is.numeric, logical(1))], row.names = FALSE)
+aggregate(cbind(deaths, person_years) ~ race, main, sum)
+```

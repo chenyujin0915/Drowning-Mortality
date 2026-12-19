@@ -1,0 +1,224 @@
+---
+title: "Step 7. RQ3: Water-setting classification and uncertainty"
+output: html_document
+---
+
+```{r dm07-input}
+knitr::opts_chunk$set(error = FALSE, cache = FALSE)
+clean <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+p <- droplevels(subset(clean$panel, age >= 5 & age <= 19))
+s <- subset(clean$standard, age %in% p$age)
+water <- unique(clean$settings[startsWith(names(clean$settings), "W")])
+known <- setdiff(water, "unspecified")
+bands <- levels(p$age_group)
+B <- 20000L
+seeds <- c(case = 20261221L, rates = 20261220L)
+stopifnot(all(rowSums(p[water]) == p$deaths), all(p$person_years > 0),
+          identical(levels(p$race), c("NHWA", "NHBA")))
+
+# Observed value first, followed by B draws.
+ci <- function(x) {
+  stopifnot(length(x) == B + 1L, all(is.finite(x)))
+  c(estimate = unname(x[1]), lower = unname(quantile(x[-1], 0.025)),
+    upper = unname(quantile(x[-1], 0.975)))
+}
+summarise_ci <- function(x) as.data.frame(t(apply(x, 2, ci)))
+```
+
+## W74 among drowning deaths
+
+```{r dm07-case}
+m <- subset(p, deaths > 0)
+X <- model.matrix(~ race + factor(age) + sex + factor(year), m)
+Y <- cbind(m$unspecified, m$deaths - m$unspecified)
+j <- match("raceNHBA", colnames(X))
+family_bin <- binomial()
+
+# Standardise both predictions to the same pooled case mix in each draw.
+margins <- function(y) {
+  n <- rowSums(y)
+  keep <- n > 0
+  fit <- glm.fit(X[keep, ], y[keep, ], family = family_bin)
+  stopifnot(fit$converged, !fit$boundary, fit$rank == ncol(X))
+  b <- fit$coefficients
+  eta <- drop(X %*% b) - X[, j] * b[j]
+  white <- weighted.mean(plogis(eta), n)
+  black <- weighted.mean(plogis(eta + b[j]), n)
+  100 * c(NHBA_pct = black, NHWA_pct = white, difference_pp = black - white)
+}
+
+# Split by year for the regression. The two outcome counts are disjoint.
+set.seed(seeds["case"])
+adj <- cbind(margins(Y), replicate(B, margins(matrix(rpois(length(Y), Y), ncol = 2))))
+completeness <- summarise_ci(t(adj))
+knitr::kable(completeness, digits = 3)
+```
+
+## Standardised rates and proportional redistribution
+
+```{r dm07-rates}
+# Match the joint Poisson draws used for RQ1 and RQ2.
+key <- c("age", "sex")
+ref <- aggregate(us_pop ~ age + sex, s, sum)
+cells <- aggregate(p[c("person_years", water)], p[c(key, "race", "age_group")], sum)
+z <- merge(cells, ref, by = key, all.x = TRUE)
+stopifnot(!anyNA(z), all(table(z$age, z$sex, z$race) == 1L))
+groups <- c(bands, "5-19")
+
+rates <- function(code) {
+  d <- z[z$race == code, ]
+  W <- cbind(model.matrix(~ 0 + age_group, d), 1) * d$us_pop
+  W <- sweep(W, 2, colSums(W), "/")
+  colnames(W) <- groups
+  A <- 1e5 * W / d$person_years
+  y <- lapply(water, function(k) {
+    n <- d[[k]]
+    rbind(n, matrix(rpois(B * length(n), n), ncol = length(n), byrow = TRUE))
+  })
+  names(y) <- water
+  observed <- lapply(y, function(x) x %*% A)
+  classified <- Reduce("+", y[known])
+
+  # Re-estimate the distribution of known settings in every replicate.
+  redistribute <- function(H) {
+    idx <- max.col(H, ties.method = "first")
+    denom <- classified %*% H
+    stopifnot(all(denom > 0))
+    extra <- y$unspecified / denom[, idx, drop = FALSE]
+    out <- lapply(known, function(k) {
+      prop_counts <- (y[[k]] %*% H)[, idx, drop = FALSE]
+      observed[[k]] + (extra * prop_counts) %*% A
+    })
+    names(out) <- known
+    stopifnot(max(abs(Reduce("+", out) - Reduce("+", observed))) < 1e-10)
+    out
+  }
+  list(observed = observed,
+       stratified = redistribute(model.matrix(~ 0 + interaction(age_group, sex), d)),
+       race_only = redistribute(matrix(1, nrow(d), 1)))
+}
+set.seed(seeds["rates"])
+b <- rates("NHBA")
+w <- rates("NHWA")
+black <- b$observed
+white <- w$observed
+RD <- Map(`-`, black, white)
+G <- RD$pool - RD$natural
+U <- black$unspecified + white$unspecified
+V <- U + black$other + white$other
+```
+
+## Identification bounds and statistical uncertainty
+
+```{r dm07-bounds}
+ends <- list(W74_lower = G - U, W74_upper = G + U,
+             W73_W74_lower = G - V, W73_W74_upper = G + V)
+
+# One simultaneous family: 3 age bands x 2 endpoints x 2 scenarios.
+E <- do.call(cbind, lapply(ends, function(x) x[, bands]))
+se <- apply(E[-1, ], 2, sd)
+stopifnot(all(se > 0))
+Z <- scale(E[-1, ], center = E[1, ], scale = se)
+critical <- unname(quantile(apply(abs(Z), 1, max), 0.95))
+bounds <- do.call(rbind, lapply(names(ends), function(k) {
+  x <- ends[[k]]
+  margin <- critical * c(apply(x[-1, bands], 2, sd), NA_real_)
+  data.frame(age_group = groups, endpoint = k, summarise_ci(x),
+             simultaneous_low = x[1, ] - margin, simultaneous_high = x[1, ] + margin,
+             row.names = NULL)
+}))
+
+rate_summary <- function(x) {
+  do.call(rbind, lapply(names(x), function(k)
+    data.frame(age_group = groups, measure = k, summarise_ci(x[[k]]), row.names = NULL)))
+}
+burden <- rate_summary(list(NHBA_W74 = black$unspecified, NHWA_W74 = white$unspecified,
+                            RD_W74 = RD$unspecified, U = U, U_extended = V))
+knitr::kable(bounds, digits = 4)
+```
+
+## Redistribution scenarios
+
+```{r dm07-scenarios}
+total <- Reduce("+", RD)
+stopifnot(all(total != 0))
+scenario <- function(nm) {
+  rd <- Map(`-`, b[[nm]], w[[nm]])
+  g <- rd$pool - rd$natural
+  pct <- lapply(rd, function(x) 100 * x / total)
+  stopifnot(max(abs(Reduce("+", pct) - 100)) < 1e-8,
+            all(g >= G - U - 1e-10 & g <= G + U + 1e-10))
+  tab <- rate_summary(c(list(G = g), setNames(rd, paste0("RD_", names(rd))),
+                        setNames(pct, paste0("pct_", names(pct)))))
+  data.frame(scenario = nm, tab)
+}
+redistribution <- do.call(rbind, lapply(names(b), scenario))
+comparison <- subset(redistribution, measure == "G")
+knitr::kable(comparison, digits = 4)
+```
+
+## Tipping points
+
+```{r dm07-tipping}
+# pB and pW denote fractions of W74 assigned to pools. The rest goes to natural water.
+tip <- function(i) {
+  ub <- black$unspecified[1, i]
+  uw <- white$unspecified[1, i]
+  g0 <- G[1, i]
+  stopifnot(ub > 0, uw > 0)
+  intercept <- (ub - uw - g0) / (2 * ub)
+  slope <- uw / ub
+  left <- max(0, -intercept / slope)
+  right <- min(1, (1 - intercept) / slope)
+  gap <- if (left > right) NA_real_ else {
+    diff <- intercept + (slope - 1) * c(left, right)
+    if (prod(diff) <= 0) 0 else min(abs(diff))
+  }
+  data.frame(age_group = groups[i], intercept, slope,
+             pW_low = if (left <= right) left else NA_real_,
+             pW_high = if (left <= right) right else NA_real_,
+             min_gap_pp = 100 * gap, row.names = NULL)
+}
+tipping <- do.call(rbind, lapply(seq_along(groups), tip))
+grid <- expand.grid(pB = seq(0, 1, 0.01), pW = seq(0, 1, 0.01))
+surface <- do.call(rbind, lapply(seq_along(groups), function(i) {
+  g <- G[1, i] + (2 * grid$pB - 1) * black$unspecified[1, i] -
+    (2 * grid$pW - 1) * white$unspecified[1, i]
+  stopifnot(max(abs(range(g) - (G[1, i] + c(-1, 1) * U[1, i]))) < 1e-10)
+  data.frame(age_group = groups[i], grid, G = g)
+}))
+knitr::kable(tipping, digits = 4)
+```
+
+## Derived contrast and export
+
+```{r dm07-output}
+# Supplementary: project the same simultaneous limits onto G(5-9) minus G(15-19).
+region <- do.call(rbind, lapply(c("W74", "W73_W74"), function(k) {
+  lo <- bounds[bounds$endpoint == paste0(k, "_lower"), ]
+  hi <- bounds[bounds$endpoint == paste0(k, "_upper"), ]
+  a <- match("5-9", groups)
+  b <- match("15-19", groups)
+  data.frame(scenario = k, age_group = c(groups, "5-9 minus 15-19"),
+    id_lower = c(lo$estimate, lo$estimate[a] - hi$estimate[b]),
+    id_upper = c(hi$estimate, hi$estimate[a] - lo$estimate[b]),
+    joint_lower = c(lo$simultaneous_low, lo$simultaneous_low[a] - hi$simultaneous_high[b]),
+    joint_upper = c(hi$simultaneous_high, hi$simultaneous_high[a] - lo$simultaneous_low[b]))
+}))
+
+rq3 <- list(completeness = completeness, burden = burden, bounds = bounds,
+            region = region, redistribution = redistribution, tipping = tipping,
+            surface = surface, B = B, seeds = seeds, critical = critical)
+dir.create("results", showWarnings = FALSE)
+saveRDS(rq3, file.path("results", "07_rq3.rds"))
+csv <- transform(region, age_group = paste(age_group, "years"))
+write.csv(csv, file.path("results", "07_rq3_bounds.csv"), row.names = FALSE, na = "")
+tables <- rbind(data.frame(scenario = "adjusted", age_group = "5-19",
+                           measure = rownames(completeness), completeness),
+                data.frame(scenario = "population", burden), redistribution,
+                data.frame(scenario = "endpoint", age_group = bounds$age_group,
+                           measure = bounds$endpoint, bounds[c("estimate", "lower", "upper")]))
+tables$age_group <- paste(tables$age_group, "years")
+write.csv(tables, file.path("results", "07_rq3_estimates.csv"), row.names = FALSE)
+knitr::kable(region, digits = 4)
+```

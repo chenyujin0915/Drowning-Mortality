@@ -1,0 +1,156 @@
+---
+title: "Step 8. Sensitivity analyses"
+output: html_document
+---
+
+```{r dm08-input}
+knitr::opts_chunk$set(error = FALSE, cache = FALSE)
+d <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+p <- merge(d$panel, d$standard, by = c("year", "age", "sex"), all.x = TRUE)
+water <- unique(d$settings[startsWith(names(d$settings), "W")])
+stopifnot(nrow(p) == nrow(d$panel), !anyNA(p), all(p$person_years > 0),
+          all(p$us_pop > 0), all(rowSums(p[water]) == p$deaths))
+B <- 20000L
+seed <- 20261222L
+set.seed(seed)
+```
+
+## Standardisation weights
+
+```{r dm08-weights}
+periods <- list(main = 2018:2025, early = 2018:2019, middle = 2020:2022,
+                late = 2023:2025, single_vintage = 2020:2025,
+                year_adjusted = 2018:2025, grouped_age = 2018:2025,
+                preschool = 2018:2025)
+bands <- levels(droplevels(subset(p, age >= 5)$age_group))
+plan <- do.call(rbind, lapply(names(periods), function(k) {
+  yrs <- periods[[k]]
+  data.frame(scenario = k, first = min(yrs), last = max(yrs),
+             age_group = if (k == "preschool") "1-4" else c(bands, "5-19"))
+}))
+
+# Apply the same stratum coefficient to each annual count pooled into a rate.
+weight <- function(i) {
+  h <- plan[i, ]
+  use <- p$year %in% periods[[h$scenario]] &
+    (if (h$age_group == "5-19") p$age >= 5 else p$age_group == h$age_group)
+  x <- p[use, ]
+  age <- if (h$scenario == "grouped_age") x$age_group else x$age
+  yr <- if (h$scenario == "year_adjusted") x$year else 1L
+  strata <- interaction(x$race, age, x$sex, yr, drop = TRUE)
+  ref <- ave(x$us_pop, strata, FUN = sum) / sum(x$us_pop[x$race == "NHWA"])
+  a <- ref / ave(x$person_years, strata, FUN = sum)
+  stopifnot(all(abs(tapply(a * x$person_years, x$race, sum) - 1) < 1e-10))
+  out <- numeric(nrow(p))
+  out[use] <- 1e5 * a * ifelse(x$race == "NHBA", 1, -1)
+  out
+}
+A <- vapply(seq_len(nrow(plan)), weight, numeric(nrow(p)))
+```
+
+## Paired Poisson bootstrap
+
+```{r dm08-draws}
+# One draw per year, age, sex, race and setting, shared by all specifications.
+simulate_rate <- function(k, coef = A) {
+  use <- p[[k]] > 0
+  n <- p[[k]][use]
+  y <- cbind(n, matrix(rpois(length(n) * B, n), nrow = length(n)))
+  a <- coef[use, , drop = FALSE]
+  list(rd = crossprod(y, a), burden = crossprod(y, abs(a)))
+}
+draws <- lapply(setNames(water, water), simulate_rate)
+rd <- lapply(draws, "[[", "rd")
+total <- Reduce("+", rd)
+total_burden <- Reduce("+", lapply(draws, "[[", "burden"))
+G <- rd$pool - rd$natural
+U <- draws$unspecified$burden
+V <- U + draws$other$burden
+ends <- list(W74_lower = G - U, W74_upper = G + U,
+             extended_lower = G - V, extended_upper = G + V)
+
+ci <- function(x) {
+  stopifnot(all(is.finite(x)), nrow(x) == B + 1L)
+  q <- apply(x[-1, , drop = FALSE], 2, quantile, c(0.025, 0.975), names = FALSE)
+  data.frame(estimate = x[1, ], lower = q[1, ], upper = q[2, ], row.names = NULL)
+}
+summarise_set <- function(x, ids) {
+  do.call(rbind, lapply(names(x), function(k)
+    data.frame(ids, metric = k, ci(x[[k]]), row.names = NULL)))
+}
+rates <- function(diff, sum_rates) {
+  list(NHBA_rate = (sum_rates + diff) / 2, NHWA_rate = (sum_rates - diff) / 2,
+       total_RD = diff, total_RR = (sum_rates + diff) / (sum_rates - diff))
+}
+estimates <- summarise_set(c(rates(total, total_burden),
+                             list(pool_RD = rd$pool, natural_RD = rd$natural, G = G)), plan)
+young <- which(plan$age_group == "5-9")
+old <- which(plan$age_group == "15-19")
+stopifnot(identical(plan$scenario[young], plan$scenario[old]))
+delta <- data.frame(plan[young, 1:3], ci(G[, young] - G[, old]), row.names = NULL)
+```
+
+## Classification bounds
+
+```{r dm08-bounds}
+# Simultaneous coverage within each specification, using the Step 7 family.
+bounds <- summarise_set(ends, plan)
+bounds$joint_high <- bounds$joint_low <- NA_real_
+for (k in delta$scenario) {
+  j <- which(plan$scenario == k & plan$age_group %in% bands)
+  E <- do.call(cbind, lapply(ends, function(x) x[, j]))
+  se <- apply(E[-1, ], 2, sd)
+  stopifnot(all(se > 0))
+  Z <- scale(E[-1, ], center = E[1, ], scale = se)
+  margin <- unname(quantile(apply(abs(Z), 1, max), 0.95)) * se
+  idx <- bounds$scenario == k & bounds$age_group %in% bands
+  stopifnot(all(bounds$estimate[idx] == E[1, ]))
+  bounds$joint_low[idx] <- E[1, ] - margin
+  bounds$joint_high[idx] <- E[1, ] + margin
+}
+```
+
+## Outcome definition and preschool comparison
+
+```{r dm08-decomposition}
+# Transport is separate, so the pool and natural-water RDs stay unchanged.
+main <- which(plan$scenario == "main")
+pre <- which(plan$scenario == "preschool")
+tpt <- simulate_rate("transport", A[, main])
+decompose <- function(j, transport = FALSE) {
+  r <- lapply(rd, function(x) x[, j, drop = FALSE])
+  ids <- plan[j, ]
+  if (transport) {
+    r$transport <- tpt$rd
+    ids$scenario <- "include_transport"
+  }
+  t <- Reduce("+", r)
+  stopifnot(all(t != 0))
+  share <- lapply(r, function(x) 100 * x / t)
+  stopifnot(max(abs(Reduce("+", share) - 100)) < 1e-8)
+  extra <- if (transport) rates(t, total_burden[, j] + tpt$burden) else list()
+  summarise_set(c(extra, setNames(r, paste0(names(r), "_RD")),
+                  setNames(share, paste0(names(r), "_pct"))), ids)
+}
+decomposition <- rbind(decompose(main), decompose(main, TRUE), decompose(pre))
+```
+
+## Export
+
+```{r dm08-export}
+sensitivity <- list(estimates = estimates, delta_G = delta, bounds = bounds,
+                    decomposition = decomposition, B = B, seed = seed)
+dir.create("results", showWarnings = FALSE)
+saveRDS(sensitivity, file.path("results", "08_sensitivity.rds"))
+report <- rbind(estimates, data.frame(delta[1:3], age_group = "5-9 minus 15-19",
+                                      metric = "delta_G", delta[4:6]),
+                subset(decomposition, scenario == "include_transport" |
+                         !metric %in% c("pool_RD", "natural_RD")))
+report$joint_high <- report$joint_low <- NA_real_
+report <- rbind(report, bounds)
+report$age_group <- paste(report$age_group, "years")
+write.csv(report, file.path("results", "08_sensitivity.csv"), row.names = FALSE, na = "")
+knitr::kable(subset(estimates, metric == "G"), digits = 4)
+knitr::kable(delta, digits = 4)
+knitr::kable(subset(decomposition, age_group %in% c("5-19", "1-4")), digits = 4)
+```

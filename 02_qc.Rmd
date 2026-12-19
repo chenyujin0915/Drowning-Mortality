@@ -1,0 +1,161 @@
+---
+title: "Step 2. Sample selection and quality control"
+output: html_document
+---
+
+```{r dm02-input}
+knitr::opts_chunk$set(error = FALSE, cache = FALSE)
+clean <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+p <- clean$panel
+s <- clean$standard
+f <- clean$flow
+
+years <- 2018:2025
+ages <- 1:19
+races <- c("NHWA", "NHBA")
+sexes <- c("Male", "Female")
+water <- c("bathtub", "pool", "natural", "other", "unspecified")
+stages <- c("records", "residents", "ages_1_19", "w_1_19", "w_5_19", "main")
+
+check <- function(ok, label) {
+  if (!length(ok) || !isTRUE(all(ok))) stop("QC failed: ", label, call. = FALSE)
+}
+
+valid <- function(x, min_value = 0) {
+  is.numeric(x) && all(is.finite(x) & x >= min_value & x == floor(x))
+}
+```
+
+```{r dm02-structure}
+check(all(c("panel", "standard", "flow", "settings") %in% names(clean)), "input")
+check(all(c("year", stages, "transport_5_19") %in% names(f)), "flow columns")
+check(all(c("year", "age", "sex", "us_pop") %in% names(s)), "standard columns")
+check(all(c("year", "age", "sex", "race", "age_group", "person_years",
+            water, "transport", "deaths") %in% names(p)), "panel columns")
+
+check(!anyNA(p) && !anyNA(s) && !anyNA(f), "missing values")
+check(identical(sort(f$year), years), "study years")
+f <- f[order(f$year), ]
+
+# Every combination must occur exactly once, including zero-death cells.
+grid_ok <- function(d) {
+  n <- length(years) * length(ages) * length(sexes)
+  keys <- c("year", "age", "sex")
+  if ("race" %in% names(d)) {
+    keys <- c(keys, "race")
+    n <- n * length(races)
+    check(d$race %in% races, "race")
+  }
+  nrow(d) == n && !anyDuplicated(d[keys]) &&
+    all(d$year %in% years & d$age %in% ages & d$sex %in% sexes)
+}
+check(grid_ok(p) && grid_ok(s), "population grid")
+group <- cut(p$age, c(0, 4, 9, 14, 19), labels = c("1-4", "5-9", "10-14", "15-19"))
+check(as.character(p$age_group) == as.character(group), "age groups")
+
+codes <- c(W65 = "bathtub", W66 = "bathtub", W67 = "pool", W68 = "pool",
+           W69 = "natural", W70 = "natural", W73 = "other", W74 = "unspecified",
+           V90 = "transport", V92 = "transport")
+check(length(clean$settings) == length(codes) &&
+        identical(clean$settings[names(codes)], codes), "ICD-10 mapping")
+check(vapply(p[c(water, "transport", "deaths")], valid, logical(1)), "counts")
+check(valid(p$person_years, 1) && valid(s$us_pop, 1), "population")
+check(rowSums(p[water]) == p$deaths, "five-setting sum")
+check(p$deaths + p$transport <= p$person_years, "deaths above population")
+```
+
+```{r dm02-flow}
+check(vapply(f[c(stages, "transport_5_19")], valid, logical(1)), "flow counts")
+check(apply(f[stages], 1, function(x) all(diff(x) <= 0)), "nested flow")
+
+main <- subset(p, age >= 5)
+annual <- aggregate(cbind(deaths, transport) ~ year, main, sum)
+check(annual$year == f$year & annual$deaths == f$main &
+        annual$transport == f$transport_5_19, "annual linkage")
+young <- aggregate(deaths ~ year, subset(p, age < 5), sum)
+check(young$deaths <= f$w_1_19 - f$w_5_19, "ages 1-4")
+check(f$w_1_19 + f$transport_5_19 <= f$ages_1_19, "transport counts")
+
+kept <- colSums(f[stages])
+selection <- data.frame(stage = stages, retained = unname(kept),
+                        excluded = c(NA, -diff(kept)), row.names = NULL)
+print(selection, row.names = FALSE)
+```
+
+```{r dm02-nchs}
+# NCHS Data Briefs 395, 521, 581 and NVSR 73(8): all resident deaths.
+# Data Brief 413 and NVSR 72(10), 73(8), 74(4), 75(8): W65-W74, all races.
+nchs <- data.frame(
+  year = 2018:2025,
+  residents = c(2839205, 2854838, 3383729, 3464231,
+                3279857, 3090964, 3072666, 3096843),
+  w_1_4 = c(443, 378, 423, 475, 458, 457, NA, NA)
+)
+ref <- nchs[match(f$year, nchs$year), ]
+external <- data.frame(
+  year = f$year,
+  resident_diff = f$residents - ref$residents,
+  drowning_diff_1_4 = f$w_1_19 - f$w_5_19 - ref$w_1_4
+)
+print(external, row.names = FALSE)
+check(external$resident_diff == 0, "NCHS resident deaths")
+check(external$drowning_diff_1_4[f$year %in% 2018:2023] == 0, "NCHS drowning")
+```
+
+```{r dm02-pep}
+# Cache official PEP tables for offline reruns.
+cache <- file.path("data", "reference")
+dir.create(cache, recursive = TRUE, showWarnings = FALSE)
+
+fetch <- function(period, name) {
+  path <- file.path(cache, name)
+  if (!file.exists(path)) {
+    url <- paste("https://www2.census.gov/programs-surveys/popest/datasets",
+                 period, "national/asrh", name, sep = "/")
+    tmp <- tempfile(tmpdir = cache)
+    on.exit(unlink(tmp))
+    check(download.file(url, tmp, mode = "wb", quiet = TRUE) == 0 &&
+            file.rename(tmp, path), name)
+  }
+  read.csv(path)
+}
+
+for (y in years) {
+  early <- y < 2020
+  period <- if (early) "2010-2020" else "2020-2025"
+  vintage <- if (early) 2020 else 2025
+  id <- if (early) 2 * (y - 2009) else 2 * (y - 2019)
+  fmt <- if (early) "NC-EST2020-ALLDATA-R-File%02d.csv" else "nc-est2025-alldata-r-file%02d.csv"
+
+  # AGESEX-RES provides a separate tabulation of the US standard population.
+  a <- fetch(period, sprintf("nc-est%d-agesex-res.csv", vintage))
+  a <- subset(a, AGE %in% ages & SEX %in% 1:2)
+  u <- subset(s, year == y)
+  idx <- match(paste(u$age, match(u$sex, sexes)), paste(a$AGE, a$SEX))
+  col <- paste0("POPESTIMATE", y)
+  check(nrow(a) == nrow(u) && !anyNA(idx) && col %in% names(a), paste(y, "AGESEX"))
+  check(u$us_pop == a[[col]][idx], paste(y, "US population"))
+
+  # Reconcile each race-specific denominator with the original July estimate.
+  b <- subset(fetch(period, sprintf(fmt, id)),
+              YEAR == y & MONTH == 7 & UNIVERSE == "R" & AGE %in% ages)
+  b <- b[order(b$AGE), ]
+  check(identical(b$AGE, ages), paste(y, "July ages"))
+  d <- subset(p, year == y)
+  cols <- paste(d$race, toupper(d$sex), sep = "_")
+  check(cols %in% names(b), paste(y, "PEP columns"))
+  pop <- as.matrix(b[unique(cols)])
+  py <- pop[cbind(match(d$age, ages), match(cols, colnames(pop)))]
+  check(d$person_years == py, paste(y, "person-years"))
+}
+```
+
+```{r dm02-output}
+qc <- list(selection = selection, annual = f, external = external,
+           population_cells = nrow(p), standard_cells = nrow(s),
+           main_cells = nrow(main), zero_cells = sum(main$deaths == 0))
+dir.create("results", showWarnings = FALSE)
+saveRDS(qc, file.path("results", "02_qc.rds"))
+print(aggregate(cbind(deaths, person_years) ~ race, main, sum))
+message("All specified checks passed.")
+```

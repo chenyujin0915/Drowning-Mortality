@@ -1,0 +1,187 @@
+---
+title: "Step 4. Diagnostic analysis"
+output: html_document
+---
+
+```{r dm04-input}
+knitr::opts_chunk$set(error = FALSE, cache = FALSE)
+clean <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+p <- droplevels(subset(clean$panel, age >= 5 & age <= 19))
+s <- subset(clean$standard, age %in% p$age)
+water <- unique(clean$settings[startsWith(names(clean$settings), "W")])
+key <- c("race", "age_group", "age", "sex")
+counts <- c("deaths", water)
+B <- 20000L
+set.seed(20261219)
+
+cells <- aggregate(p[c("person_years", counts)], p[key], sum)
+ref <- aggregate(us_pop ~ age + sex, s, sum)
+z <- merge(cells, ref, by = c("age", "sex"), all.x = TRUE)
+stopifnot(nrow(z) == nrow(cells), !anyNA(z), all(z$person_years > 0),
+          all(z$us_pop > 0), all(z$deaths == rowSums(z[water])),
+          identical(levels(z$race), c("NHWA", "NHBA")))
+```
+
+## Cell counts and population weights
+
+```{r dm04-support}
+zeros <- data.frame(outcome = counts, annual = colSums(p[counts] == 0),
+                    pooled = colSums(z[counts] == 0), row.names = NULL)
+events <- aggregate(z[counts], z[c("age_group", "race")], sum)
+redist <- aggregate(cbind(deaths, unspecified) ~ race + age_group + sex, z, sum)
+redist$known <- redist$deaths - redist$unspecified
+period <- cut(p$year, c(2017, 2019, 2022, 2025),
+              labels = c("2018-19", "2020-22", "2023-25"))
+periods <- aggregate(p[counts], list(period = period, age_group = p$age_group,
+                                     race = p$race), sum)
+known_period <- aggregate(list(known = p$deaths - p$unspecified),
+                          c(list(period = period), p[c("race", "age_group", "sex")]), sum)
+
+# Contribution of one death to the directly standardised rate.
+g <- interaction(z$race, z$age_group, drop = TRUE)
+z$w <- z$us_pop / ave(z$us_pop, g, FUN = sum)
+z$a <- 1e5 * z$w / z$person_years
+stopifnot(all(abs(tapply(z$w, g, sum) - 1) < 1e-10))
+weights <- do.call(rbind, lapply(split(z, g), function(d) {
+  v <- d$a^2 * (d$pool + d$natural)
+  data.frame(race = d$race[1], age_group = d$age_group[1],
+             max_weight = max(d$w), weight_cv = sd(d$a) / mean(d$a),
+             max_variance_share = max(v) / sum(v))
+}))
+print(zeros, row.names = FALSE)
+print(events, row.names = FALSE)
+print(weights, row.names = FALSE, digits = 3)
+print(range(redist$known))
+print(sapply(periods[water], min))
+print(tapply(known_period$known, known_period$period, min))
+```
+
+## Year-to-year variation within strata
+
+```{r dm04-time}
+# Condition on the pooled count under a constant annual rate per stratum.
+groups <- split(p, interaction(p$race, p$age, p$sex, drop = TRUE))
+time_check <- function(outcome, n_sim = 4999L) {
+  observed <- 0
+  simulated <- numeric(n_sim)
+  for (d in groups) {
+    y <- d[[outcome]]
+    if (sum(y) == 0) next
+    prob <- d$person_years / sum(d$person_years)
+    mu <- sum(y) * prob
+    observed <- observed + sum((y - mu)^2 / mu)
+    draws <- rmultinom(n_sim, sum(y), prob)
+    simulated <- simulated + colSums((draws - mu)^2 / mu)
+  }
+  data.frame(outcome, observed, reference_mean = mean(simulated),
+             upper_p = (1 + sum(simulated >= observed)) / (n_sim + 1))
+}
+temporal <- do.call(rbind, lapply(c("deaths", "pool", "natural", "unspecified"),
+                                  time_check))
+print(temporal, row.names = FALSE, digits = 4)
+```
+
+## W74 grouped binomial model
+
+```{r dm04-w74}
+m <- droplevels(subset(p, deaths > 0))
+fit <- glm(cbind(unspecified, deaths - unspecified) ~
+             race + factor(age) + sex + factor(year), data = m, family = binomial())
+X <- model.matrix(fit)
+mixed <- with(m, unspecified > 0 & unspecified < deaths)
+overlap <- xtabs(deaths ~ age + sex + year + race, p)
+both <- apply(overlap > 0, 1:3, all)
+
+# Refit after deleting each occupied cell, holding the target case mix fixed.
+Y <- cbind(m$unspecified, m$deaths - m$unspecified)
+race_col <- match("raceNHBA", colnames(X))
+margin <- function(beta) {
+  lp <- as.vector(X %*% beta) - X[, race_col] * beta[race_col]
+  weighted.mean(plogis(lp + beta[race_col]) - plogis(lp), m$deaths)
+}
+baseline <- margin(coef(fit))
+shift <- vapply(seq_len(nrow(m)), function(i) {
+  refit <- glm.fit(X[-i, ], Y[-i, ], family = binomial())
+  if (!refit$converged || refit$boundary || refit$rank < ncol(X)) return(NA_real_)
+  100 * (margin(refit$coefficients) - baseline)
+}, numeric(1))
+w74 <- list(
+  cases = sum(m$deaths), events = sum(m$unspecified),
+  rows = nrow(m), parameters = ncol(X), rank = fit$rank,
+  mixed_rows = sum(mixed), mixed_rank = qr(X[mixed, , drop = FALSE])$rank,
+  converged = fit$converged, boundary = fit$boundary,
+  finite = all(is.finite(c(coef(fit), vcov(fit)))),
+  fitted_range = range(fitted(fit)),
+  pearson_df = sum(residuals(fit, type = "pearson")^2) / df.residual(fit),
+  max_cook = max(cooks.distance(fit)),
+  max_race_dfbeta = max(abs(dfbetas(fit)[, "raceNHBA"])),
+  stable_refits = sum(is.finite(shift)), max_change_pp = max(abs(shift)),
+  overlap_fraction = sum(apply(overlap, 1:3, sum)[both]) / sum(overlap)
+)
+print(unlist(w74), digits = 4)
+```
+
+## Poisson simulation and contrast precision
+
+```{r dm04-pilot}
+# Reuse the same draws for every linear contrast and age range.
+y <- as.matrix(z[water])
+draw <- matrix(rpois(length(y) * B, lambda = as.vector(y)), ncol = B)
+sign_race <- ifelse(z$race == "NHBA", 1, -1)
+linear <- function(a, settings) {
+  k <- as.vector(outer(a, settings))
+  as.numeric(crossprod(k, draw))
+}
+indicator <- function(name) as.numeric(water == name)
+pool_diff <- indicator("pool") - indicator("natural")
+age_sets <- c(split(seq_len(nrow(z)), z$age_group), list(overall = seq_len(nrow(z))))
+
+pilot <- function(i) {
+  a <- numeric(nrow(z))
+  pop <- sum(z$us_pop[i[z$race[i] == "NHWA"]])
+  a[i] <- 1e5 * z$us_pop[i] / pop / z$person_years[i]
+  rd <- linear(a * sign_race, rep(1, length(water)))
+  G <- linear(a * sign_race, pool_diff)
+  U <- linear(a, indicator("unspecified"))
+  V <- U + linear(a, indicator("other"))
+  limits <- cbind(G - U, G + U, G - V, G + V)
+  se <- sqrt(sum(a^2 * (z$pool + z$natural)))
+  info <- data.frame(se_G = se, boot_sd_G = sd(G), rd_nonpositive = sum(rd <= 0),
+                     min_endpoint_sd = min(apply(limits, 2, sd)),
+                     invalid = sum(!is.finite(c(rd, G, limits))))
+  list(info = info, G = G, limits = limits)
+}
+runs <- lapply(age_sets, pilot)
+precision <- do.call(rbind, lapply(runs, "[[", "info"))
+age_runs <- runs[levels(z$age_group)]
+G_draws <- do.call(cbind, lapply(age_runs, "[[", "G"))
+C <- diff(diag(ncol(G_draws)))
+S <- C %*% cov(G_draws) %*% t(C)
+endpoints <- do.call(cbind, lapply(age_runs, "[[", "limits"))
+sim_max <- apply(abs(scale(endpoints)), 1, max)
+joint <- c(rank = qr(S)$rank, condition = kappa(S, exact = TRUE),
+           finite_max = sum(is.finite(sim_max)))
+
+# Zero white-group denominators for setting-specific rate ratios.
+white <- z$race == "NHWA"
+rr_zero <- t(vapply(age_sets, function(i) {
+  a <- as.numeric(white & seq_len(nrow(z)) %in% i)
+  vapply(water, function(w) sum(linear(a, indicator(w)) == 0), numeric(1))
+}, numeric(length(water))))
+colnames(rr_zero) <- water
+print(precision, digits = 4)
+print(joint, digits = 4)
+print(rr_zero)
+```
+
+## Save diagnostic outputs
+
+```{r dm04-export}
+diagnostics <- list(zeros = zeros, events = events, weights = weights,
+                    redistribution = redist, periods = periods, known_period = known_period,
+                    temporal = temporal,
+                    w74 = w74, B = B, precision = precision, joint = joint,
+                    rr_zero = rr_zero)
+dir.create("results", showWarnings = FALSE)
+saveRDS(diagnostics, file.path("results", "04_diagnostics.rds"))
+```

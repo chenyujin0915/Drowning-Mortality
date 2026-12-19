@@ -1,0 +1,483 @@
+---
+title: "Step 9. Drowning mortality in the United States"
+output: md_document
+---
+
+Run from the project root after Steps 1, 3 and 5–8. Required packages are
+officer, flextable, knitr and rmarkdown. All estimates come from the
+saved analyses. The Word files contain editable tables and figure legends.
+
+```{r dm09-input, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE, cache = FALSE)
+library(officer)
+library(flextable)
+out <- "output"
+dir.create(out, showWarnings = FALSE)
+load_result <- function(name) readRDS(file.path("results", paste0(name, ".rds")))
+clean <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+d <- load_result("03_descriptive")
+q1 <- load_result("05_rq1")
+q2 <- load_result("06_rq2")
+q3 <- load_result("07_rq3")
+sens <- load_result("08_sensitivity")
+
+e <- q1$estimates
+g <- as.data.frame(q2$contrasts)
+bands <- setdiff(rownames(g), "delta_G")
+span <- function(x) paste(x, collapse = "–")
+yrs <- span(q1$years)
+all_age <- paste(q1$ages, collapse = "-")
+ages <- c(bands, all_age)
+age_lab <- function(x) gsub("-", "–", x, fixed = TRUE)
+setting <- c(bathtub = "Bathtub", pool = "Swimming pool", natural = "Natural water",
+             other = "Other specified", unspecified = "Unspecified")
+keys <- names(setting)
+where <- paste0("USA, ", yrs)
+target <- paste0("aged ", span(q1$ages), " years, ", where)
+flow <- clean$flow
+N <- sum(flow$main)
+interval <- c("estimate", "lower", "upper")
+
+# Enforce a single row per key before assembling tables across steps.
+take <- function(x, key, id) {
+  i <- match(id, key)
+  stopifnot(!anyDuplicated(key), !anyNA(i))
+  x[i, , drop = FALSE]
+}
+by_age <- function(x, id = ages) take(x, x$age_group, id)
+est <- function(m, w = "total") {
+  x <- q2$estimates
+  x <- by_age(x[x$metric == m & x$setting == w, ], bands)
+  rbind(x[interval], e[[m]][w, interval])
+}
+pool <- est("RD", "pool")
+natural <- est("RD", "natural")
+g_all <- q1$contrasts["G_pool_minus_natural", ]
+g_obs <- rbind(g[bands, ], g_all)
+label_delta <- paste(bands[1], "minus", tail(bands, 1))
+limits <- subset(q3$region, age_group != all_age)
+lim <- function(k) by_age(subset(limits, scenario == k), c(bands, label_delta))
+primary <- lim("W74")
+expanded <- lim("W73_W74")
+same <- function(a, b) isTRUE(all.equal(as.numeric(a), as.numeric(b), tolerance = 1e-8))
+stopifnot(length(bands) == 3L, q1$B == q2$B, q1$B == sens$B, q1$B == q3$B,
+          same(range(flow$year), q1$years),
+          N == sum(d$by_age$deaths), N == sum(d$annual$deaths),
+          same(flow$main, d$annual$deaths[match(flow$year, d$annual$year)]),
+          same(rowSums(d$annual[keys]), d$annual$deaths),
+          same(sum(e$RD[keys, "estimate"]), e$RD["total", "estimate"]),
+          same(sum(e$contribution_pct$estimate), 100),
+          same(pool$estimate - natural$estimate, g_obs$estimate),
+          same(g["delta_G", "estimate"], g[1, "estimate"] - g[length(bands), "estimate"]),
+          all(limits$joint_lower <= limits$id_lower & limits$joint_upper >= limits$id_upper),
+          same(subset(sens$delta_G, scenario == "main")$estimate, g["delta_G", "estimate"]))
+```
+
+```{r dm09-format, include=FALSE}
+num <- function(x, digits = 3) {
+  s <- sprintf("%.*f", digits, x)
+  sub("^-", "−", sub("^-0([.]0+)$", "0\\1", s))
+}
+count <- function(x) formatC(x, format = "f", digits = 0, big.mark = ",")
+pair <- function(lo, hi, n = 3) paste0("(", num(lo, n), ", ", num(hi, n), ")")
+ci <- function(x, n = 3, sep = "\n") {
+  paste(num(x$estimate, n), pair(x$lower, x$upper, n), sep = sep)
+}
+one <- function(x, n = 3) ci(x, n, " ")
+rate_note <- "Rates and rate differences (RDs) are per 100 000 person-years. We standardised by single year of age and sex using the pooled US population within each age range."
+race_note <- "Black and White refer to non-Hispanic individuals in the respective single-race groups. The RD subtracts the White rate from the Black rate. The rate ratio (RR) divides the Black rate by the White rate."
+boot <- sprintf("We calculated 95%% confidence intervals (CIs) from %s Poisson bootstrap samples.", count(q1$B))
+g_note <- "G equals the swimming pool RD minus the natural water RD. Positive values indicate a larger pool RD. Negative values indicate a larger natural water RD."
+delta_note <- sprintf("ΔG equals G at ages %s minus G at ages %s.", age_lab(bands[1]), age_lab(tail(bands, 1)))
+
+# Fixed widths and three horizontal rules preserve editable Word cells.
+font_name <- "Times New Roman"
+new_doc <- function() {
+  section <- prop_section(page_size = page_size(width = 8.5, height = 11),
+                          page_margins = page_mar(top = 0.85, bottom = 0.8,
+                                                  left = 0.75, right = 0.75, gutter = 0))
+  body_set_default_section(read_docx(), section)
+}
+para <- function(doc, txt, size = 10.5, heading = FALSE) {
+  style <- fp_text(font.family = font_name, font.size = size, bold = heading)
+  space <- fp_par(padding.top = if (heading) 5 else 3, padding.bottom = if (heading) 9 else 2,
+                  line_spacing = 1.1, keep_with_next = heading)
+  body_add_fpar(doc, fpar(ftext(txt, style), fp_p = space))
+}
+table_page <- function(doc, title, cols, headers, widths, notes, left = 1,
+                       merge = NULL, strong = NULL, size = 10.5, pad = 7) {
+  x <- as.data.frame(cols, stringsAsFactors = FALSE)
+  stopifnot(ncol(x) == length(headers), length(headers) == length(widths),
+            !anyNA(x), !any(grepl("\\b(NA|Inf|NaN)\\b", unlist(x))))
+  names(x) <- paste0("v", seq_along(cols))
+  ft <- flextable(x) |>
+    set_header_labels(values = setNames(headers, names(x))) |>
+    border_remove() |>
+    font(fontname = font_name, part = "all") |>
+    fontsize(size = size, part = "all") |>
+    bold(part = "header") |>
+    align(align = "right", part = "all") |>
+    align(j = left, align = "left", part = "all") |>
+    valign(valign = "center", part = "all") |>
+    padding(padding.top = pad, padding.bottom = pad,
+            padding.left = 3, padding.right = 3, part = "all") |>
+    width(width = 7 * widths / sum(widths)) |>
+    set_table_properties(layout = "fixed", align = "center",
+                         opts_word = list(split = FALSE))
+  if (length(merge)) ft <- merge_v(ft, j = merge)
+  if (length(strong)) ft <- bold(ft, i = strong, part = "body")
+  rule <- fp_border(width = 1.1, color = "black")
+  ft <- ft |>
+    hline_top(border = rule, part = "header") |>
+    hline_bottom(border = fp_border(width = 0.65), part = "header") |>
+    hline_bottom(border = rule, part = "body")
+  if (length(doc) > 1L) doc <- body_add_break(doc)
+  doc <- para(doc, title, 13, TRUE)
+  doc <- body_add_flextable(doc, ft)
+  for (note in notes) doc <- para(doc, note)
+  doc
+}
+```
+
+```{r dm09-main, include=FALSE}
+# Table 1. Match the counts and standardised rates by age and race.
+fields <- c("race", "deaths", "person_years", "deaths_std")
+tot <- rbind(d$by_age[c("age_group", fields)], data.frame(age_group = all_age, d$overall[fields]))
+index <- expand.grid(race = c("NHBA", "NHWA"), age = ages, stringsAsFactors = FALSE)
+tot <- take(tot, paste(tot$race, tot$age_group), paste(index$race, index$age))
+interleave <- function(a, b) as.vector(rbind(a, b))
+black <- est("NHBA")
+white <- est("NHWA")
+stopifnot(same(tot$deaths_std, interleave(black$estimate, white$estimate)))
+main <- table_page(new_doc(),
+  paste("Table 1. Unintentional drowning mortality by age and race among people", target),
+  list(age_lab(index$age), rep(c("Black", "White"), length(ages)), count(tot$deaths),
+       count(tot$person_years), interleave(ci(black), ci(white)),
+       rep(ci(est("RD")), each = 2), rep(ci(est("RR"), 2), each = 2)),
+  c("Age\n(years)", "Race", "Deaths", "Person-years", "Rate\n(95% CI)", "RD\n(95% CI)", "RR\n(95% CI)"),
+  c(.62, .60, .60, 1.07, 1.42, 1.42, 1.27),
+  c("Sources include the National Vital Statistics System and the US Census Bureau Population Estimates Program. Deaths include unintentional drowning and submersion (ICD-10 W65–W74).",
+    rate_note, race_note, boot),
+  left = 1:2, merge = c(1, 6, 7), strong = which(index$age == all_age), size = 10)
+
+# Table 2. Preserve signed contributions, including negative estimates.
+cell <- function(m, n = 3) ci(e[[m]][keys, ], n)
+combined <- q1$contrasts["pool_natural_pct", ]
+main <- table_page(main,
+  paste("Table 2. Contributions of water settings to the Black–White drowning mortality difference at ages",
+        span(q1$ages), "years,", where),
+  list(unname(setting), cell("NHBA"), cell("NHWA"), cell("RD"), cell("RR", 2),
+       cell("contribution_pct", 1)),
+  c("Water setting", "Black rate\n(95% CI)", "White rate\n(95% CI)", "RD\n(95% CI)",
+    "RR\n(95% CI)", "Share, %\n(95% CI)"),
+  c(1.14, 1.20, 1.20, 1.27, 1.10, 1.09),
+  c(rate_note, race_note,
+    sprintf("Each share is 100 times the setting-specific RD divided by the overall RD (%s). A negative share offsets part of the overall difference. Rounding affects the total percentage.", num(e$RD["total", "estimate"])),
+    sprintf("Swimming pools and natural water together accounted for %s%% of the overall RD (95%% CI %s%% to %s%%).",
+            num(combined$estimate, 1), num(combined$lower, 1), num(combined$upper, 1)),
+    boot), size = 10, pad = 9)
+
+# Table 3. Separate identification bounds from simultaneous uncertainty.
+contrast_names <- c(age_lab(bands), "ΔG")
+limits_pair <- function(which) {
+  extract <- function(x) pair(x[[paste0(which, "_lower")]], x[[paste0(which, "_upper")]])
+  interleave(extract(primary), extract(expanded))
+}
+scenarios <- c("W74", "W73 + W74")
+wald <- q2$wald
+pval <- if (wald$p_value < .001) "p < 0.001" else paste("p =", num(wald$p_value))
+main <- table_page(main,
+  paste("Table 3. Age differences in the contributions of swimming pools and natural water under alternative classifications,", where),
+  list(rep(contrast_names, each = 2), rep(ci(g), each = 2), rep(scenarios, nrow(g)),
+       limits_pair("id"), limits_pair("joint")),
+  c("Age (years)\nor contrast", "G or ΔG\n(95% CI)", "Codes\nreassigned",
+    "Identification\nbounds", "Simultaneous\n95% outer limits"),
+  c(.98, 1.52, 1.12, 1.67, 1.71),
+  c(paste("All contrasts are per 100 000 person-years. RD denotes the standardised Black minus White rate difference.", g_note, delta_note),
+    sprintf("The Wald test for variation in G across the three age groups gave χ²(%d) = %s, %s.",
+            wald$df, num(wald$chi_sq, 2), pval),
+    "The primary analysis allows any reassignment of unspecified drownings (W74) within each race. The expanded analysis also allows reassignment of other specified drownings (W73). All remaining classifications stay fixed.",
+    sprintf("Identification bounds reflect classification uncertainty. The outer limits add sampling uncertainty using %s Poisson bootstrap samples, with simultaneous coverage across 12 endpoints. Subtracting the opposite endpoints for the youngest and oldest groups gives conservative outer limits for ΔG. CI denotes confidence interval.", count(q3$B))),
+  merge = 1:2, strong = which(rep(contrast_names, each = 2) == "ΔG"), size = 10.5)
+```
+
+```{r dm09-supplement, include=FALSE}
+# S1 and S2. Reconstruct the selection totals from the saved annual flow.
+stages <- c(records = "All death records in the US mortality files",
+            residents = "US residents", ages_1_19 = "Residents aged 1–19 years",
+            w_1_19 = "Unintentional drowning at ages 1–19 years",
+            w_5_19 = "Unintentional drowning at ages 5–19 years",
+            main = "Non-Hispanic Black or White, single race")
+kept <- colSums(flow[names(stages)])
+stopifnot(all(diff(kept) <= 0))
+preschool <- subset(clean$panel, age_group == "1-4")
+supp <- table_page(new_doc(),
+  paste("Table S1. Selection of unintentional drowning deaths,", where),
+  list(unname(stages), count(kept), c("Not applicable", count(-diff(kept)))),
+  c("Selection criterion", "Deaths retained", "Deaths excluded\nat this step"),
+  c(4.1, 1.43, 1.47),
+  c("The National Vital Statistics System mortality files cover the 50 states and the District of Columbia. Each row applies the next criterion to the preceding row. Age refers to completed years.",
+    "The underlying cause of death identifies unintentional drowning and submersion (ICD-10 W65–W74). The final restriction excludes all other race and ethnicity classifications, including missing information.",
+    sprintf("The separate analysis of children aged 1–4 years included %s deaths after applying the same race and ethnicity criteria. The expanded outcome added %s water transport deaths (V90 and V92) at ages 5–19 years.",
+            count(sum(preschool$deaths)), count(sum(flow$transport_5_19)))), strong = length(kept))
+
+annual <- d$annual[c("deaths", keys)]
+annual <- rbind(annual, colSums(annual))
+n_pct <- lapply(annual[keys], function(x)
+  sprintf("%s (%s)", count(x), num(100 * x / annual$deaths, 1)))
+supp <- table_page(supp,
+  paste("Table S2. Annual distribution of unintentional drowning deaths by water setting among people", target),
+  c(list(c(as.character(d$annual$year), "Total"), count(annual$deaths)), n_pct),
+  c("Year", "Deaths", "Bathtub", "Swimming\npool", "Natural\nwater", "Other\nspecified", "Unspecified"),
+  c(.58, .66, 1.02, 1.14, 1.27, 1.09, 1.24),
+  c("Setting columns show deaths (row %). The denominator includes all drowning deaths among non-Hispanic Black and White individuals in each row. Rounding affects the sum of percentages.",
+    "ICD-10 codes identify bathtubs (W65–W66), swimming pools (W67–W68), natural water (W69–W70), other specified drowning (W73) and unspecified drowning (W74)."),
+  strong = nrow(annual), size = 10)
+
+# S3. Case percentages and population rates use different denominators.
+burden <- subset(q3$burden, age_group == all_age)
+raw <- d$overall[match(c("NHBA", "NHWA"), d$overall$race), ]
+crude <- 100 * raw$unspecified / raw$deaths
+case_col <- function(i, k) {
+  raw_values <- if (i < 3) c(count(raw$unspecified[i]), num(crude[i], 2)) else
+    c("Not applicable", num(crude[1] - crude[2], 2))
+  c(raw_values, one(q3$completeness[i, ], 2), one(take(burden, burden$measure, k)))
+}
+supp <- table_page(supp,
+  paste("Table S3. Unspecified settings by race at ages", span(q1$ages), "years,", where),
+  list(c("Deaths with unspecified setting, n", "Unspecified among deaths, %",
+         "Adjusted percentage (95% CI)", "Standardised rate (95% CI)"),
+       case_col(1, "NHBA_W74"), case_col(2, "NHWA_W74"), case_col(3, "RD_W74")),
+  c("Measure", "Black", "White", "Black minus White"), c(2.19, 1.55, 1.55, 1.71),
+  c(sprintf("The percentages use %s non-Hispanic Black deaths and %s non-Hispanic White deaths as denominators. Differences in percentages use percentage points.",
+            count(raw$deaths[1]), count(raw$deaths[2])),
+    "The logistic model estimates the probability of an unspecified setting (W74) among drowning deaths. We averaged predictions over the pooled distribution of single year of age, sex and calendar year.",
+    "Population rates use person-years as denominators and the pooled US age and sex distribution as the standard. Units are deaths per 100 000 person-years.", boot),
+  size = 10, pad = 10)
+
+# S4. The same comparisons under both proportional allocation models.
+red <- q3$redistribution
+models <- c(observed = "As recorded", stratified = "Race, age group and sex",
+            race_only = "Race alone")
+idx <- expand.grid(model = names(models), age = ages, stringsAsFactors = FALSE)
+compare <- function(m) {
+  x <- red[red$measure == m, ]
+  take(x, paste(x$scenario, x$age_group), paste(idx$model, idx$age))
+}
+stopifnot(same(compare("RD_pool")$estimate - compare("RD_natural")$estimate, compare("G")$estimate))
+supp <- table_page(supp,
+  paste("Table S4. Black–White drowning rate differences after proportional redistribution of unspecified settings,", where),
+  list(age_lab(idx$age), unname(models[idx$model]), ci(compare("RD_pool")),
+       ci(compare("RD_natural")), ci(compare("G"))),
+  c("Age\n(years)", "Redistribution\nstrata", "Pool RD\n(95% CI)", "Natural water RD\n(95% CI)", "G\n(95% CI)"),
+  c(.67, 1.55, 1.57, 1.63, 1.58),
+  c(paste("Within each stratum, we assigned W74 deaths in proportion to deaths in the four specified settings. We recalculated these shares in each bootstrap sample.", g_note),
+    paste("RD denotes the non-Hispanic Black rate minus the non-Hispanic White rate.", rate_note), boot),
+  left = 1:2, merge = 1, size = 10, pad = 4)
+```
+
+```{r dm09-sensitivity, include=FALSE}
+# S5. Keep the original bootstrap intervals for the reference row.
+spec <- c(early = "Early period", middle = "Middle period", late = "Late period",
+          single_vintage = "One population vintage", year_adjusted = "Year in standardisation",
+          grouped_age = "Grouped ages")
+delta <- take(sens$delta_G, sens$delta_G$scenario, names(spec))
+labels <- c(paste0("Primary analysis\n", yrs),
+            paste0(spec, "\n", delta$first, "–", delta$last))
+gs <- subset(sens$estimates, metric == "G")
+cols_g <- lapply(bands, function(age) {
+  x <- gs[gs$age_group == age, ]
+  c(ci(g[age, ]), ci(take(x, x$scenario, names(spec))))
+})
+metric_ci <- function(x, m, n = 3) one(take(x, x$metric, m), n)
+tpt <- subset(sens$decomposition, scenario == "include_transport" & age_group == all_age)
+stopifnot(same(tpt$estimate[match(c("pool_RD", "natural_RD"), tpt$metric)],
+               c(tail(pool$estimate, 1), tail(natural$estimate, 1))))
+supp <- table_page(supp,
+  paste("Table S5. Sensitivity of the age contrasts to study period, standardisation and outcome definition,", where),
+  c(list(labels), cols_g, list(c(ci(g["delta_G", ]), ci(delta)))),
+  c("Specification", paste0("G at ", age_lab(bands), "\n(95% CI)"), "ΔG\n(95% CI)"),
+  c(1.50, 1.34, 1.44, 1.44, 1.28),
+  c(paste("RD denotes the non-Hispanic Black minus White rate difference per 100 000 person-years.", g_note, delta_note),
+    "The primary analysis standardised by single year of age and sex. The single-vintage analysis used years covered by one population release. The final two analyses added calendar year to the strata or replaced single years of age with age groups.",
+    sprintf("Adding water transport deaths (V90 and V92) as a separate category left G and ΔG unchanged. At ages %s, the overall RD was %s and the rate ratio was %s. The pool and natural water shares were %s%% and %s%%, respectively.",
+            span(q1$ages), metric_ci(tpt, "total_RD"), metric_ci(tpt, "total_RR", 2),
+            num(tpt$estimate[tpt$metric == "pool_pct"], 1), num(tpt$estimate[tpt$metric == "natural_pct"], 1)),
+    boot), size = 9.5, pad = 5, strong = 1)
+
+# S6. Use the separate preschool standard and its own overall RD.
+pre <- subset(sens$estimates, scenario == "preschool")
+decomp <- subset(sens$decomposition, scenario == "preschool")
+pre_col <- function(suffix, n) metric_ci(decomp, paste0(keys, suffix), n)
+supp <- table_page(supp,
+  paste("Table S6. Contributions to the Black–White drowning mortality difference among children aged 1–4 years,", where),
+  list(c(unname(setting), "All settings"), c(pre_col("_RD", 3), metric_ci(pre, "total_RD")),
+       c(pre_col("_pct", 1), "100")),
+  c("Water setting", "RD (95% CI)", "Share, % (95% CI)"), c(2.05, 2.5, 2.45),
+  c(sprintf("This comparison included %s deaths over %s person-years, separate from the main study population. Standardised rates were %s among Black children and %s among White children. The rate ratio was %s.",
+            count(sum(preschool$deaths)), count(sum(preschool$person_years)), metric_ci(pre, "NHBA_rate"),
+            metric_ci(pre, "NHWA_rate"), metric_ci(pre, "total_RR", 2)),
+    paste(rate_note, race_note),
+    sprintf("Each share uses the total RD at ages 1–4 as the denominator. The pool RD minus the natural water RD was %s.", metric_ci(pre, "G")),
+    boot), strong = length(keys) + 1L)
+```
+
+```{r dm09-graphics, include=FALSE}
+# Use physical units for labels and a common linear scale within each figure.
+ink <- "#162E40"
+teal <- "#00736E"
+slate <- "#445866"
+rule <- "#B9C7CD"
+figure <- function(id, height, draw) {
+  jpeg(file.path(out, paste0("Figure_", id, ".jpeg")), width = 7, height = height,
+       units = "in", res = 1200, pointsize = 10, quality = 100, bg = "white")
+  on.exit(dev.off())
+  par(mai = rep(0, 4), xaxs = "i", yaxs = "i", family = "sans", lend = "butt",
+      col = ink, fg = ink)
+  plot.new()
+  plot.window(c(0, 7), c(0, height))
+  force(draw)
+}
+txt <- function(x, y, label, adj = .5, size = 1, bold = FALSE, col = ink)
+  text(x, y, label, adj = c(adj, .5), cex = size, font = if (bold) 2 else 1, col = col)
+scale_x <- function(ticks, left, right, y, title) {
+  x <- function(v) left + (v - min(ticks)) * (right - left) / diff(range(ticks))
+  segments(left, y, right, y, col = slate)
+  segments(x(ticks), y, x(ticks), y - .05, col = slate)
+  txt(x(ticks), y - .16, ifelse(ticks == 0, "0", num(ticks, 1)), size = .92)
+  txt((left + right) / 2, y - .41, title, size = .99, bold = TRUE)
+  x
+}
+bars <- function(lo, hi, y, colour = ink) {
+  segments(lo, y, hi, y, lwd = 1.5, col = colour)
+  segments(c(lo, hi), y - .06, c(lo, hi), y + .06, lwd = 1.3, col = colour)
+}
+separators <- function(y) segments(.06, y, 6.94, y, col = rule, lwd = .8)
+
+# Figure 1. The percentage column uses the total RD within each age group.
+share <- function(w) est("contribution_pct", w)[seq_along(bands), ]
+figure("1", 3.65, {
+  mid <- c(2.80, 1.94, 1.08)
+  y <- as.vector(rbind(mid + .16, mid - .16))
+  txt(c(.07, .98), 3.46, c("Age (years)", "Water setting"), 0, .97, TRUE)
+  txt(3.72, 3.46, "Rate difference (95% CI)", bold = TRUE)
+  txt(6.90, 3.46, "Share, % (95% CI)", 1, .97, TRUE)
+  separators(c(3.26, mid - .43))
+  txt(.08, mid, age_lab(bands), 0, 1.07, TRUE)
+  txt(.98, y, rep(setting[c("pool", "natural")], length(bands)), 0, .98)
+  values <- interleave(one(share("pool"), 1), one(share("natural"), 1))
+  txt(6.90, y, values, 1, .98)
+  ticks <- pretty(c(0, pool$upper, natural$upper), n = 6)
+  x <- scale_x(ticks, 2.25, 5.17, .65, "Deaths per 100 000 person-years")
+  for (i in 1:2) {
+    z <- list(pool, natural)[[i]][seq_along(bands), ]
+    pos <- y[seq(i, length(y), 2)]
+    colour <- c(ink, teal)[i]
+    bars(x(z$lower), x(z$upper), pos, colour)
+    points(x(z$estimate), pos, pch = c(21, 23)[i], cex = 1.36, lwd = 1.8,
+           col = colour, bg = c(ink, "white")[i])
+  }
+})
+
+# Figure 2. Use one zero line and the same scale for G and its age contrast.
+figure("2", 4.60, {
+  ticks <- pretty(range(limits$joint_lower, limits$joint_upper), n = 8)
+  x <- scale_x(ticks, 1.97, 6.83, .58, "G or ΔG per 100 000 person-years")
+  mid <- c(3.47, 2.65, 1.83, 1.01)
+  y <- as.vector(rbind(mid + .15, mid - .15))
+  txt(.06, 4.09, "Age (years)", 0, .94, TRUE)
+  txt(.91, 4.09, "Reassigned", 0, .94, TRUE)
+  txt(.07, mid, contrast_names, 0, 1.07, TRUE)
+  txt(.91, y, rep(scenarios, length(mid)), 0, .91)
+  separators(c(3.90, mid[1:3] - .41))
+  segments(x(0), .58, x(0), 3.90, lty = "32", col = slate, lwd = 1.15)
+  txt(x(min(ticks)), 4.09, "Natural water (G < 0)", 0, .94, TRUE)
+  txt(x(max(ticks)), 4.09, "Swimming pool (G > 0)", 1, .94, TRUE)
+  ends <- function(m) x(interleave(primary[[m]], expanded[[m]]))
+  bars(ends("joint_lower"), ends("joint_upper"), y, slate)
+  segments(ends("id_lower"), y, ends("id_upper"), y, col = teal, lwd = 6.5)
+  points(x(rep(g$estimate, each = 2)), y, pch = 21, bg = "white", col = ink,
+         lwd = 1.8, cex = 1.23)
+  points(.18, 4.42, pch = 21, bg = "white", lwd = 1.8, cex = 1.23)
+  segments(1.91, 4.42, 2.25, 4.42, col = teal, lwd = 6.5)
+  bars(4.34, 4.68, 4.42, slate)
+  txt(c(.32, 2.34, 4.77), 4.42,
+      c("Observed value", "Identification bounds", "95% simultaneous limits"), 0, .99)
+})
+```
+
+```{r dm09-tipping, include=FALSE}
+# Figure S1. Plot the saved grid with an analytical boundary, not a rounded contour.
+tip <- q3$tipping
+surface <- q3$surface
+check_grid <- by_age(subset(q3$region, scenario == "W74"))
+stopifnot(same(tapply(surface$G, surface$age_group, min)[ages], check_grid$id_lower),
+          same(tapply(surface$G, surface$age_group, max)[ages], check_grid$id_upper))
+figure("S1", 6.95, {
+  # A shared, signed scale for all four panels.
+  lim_g <- ceiling(max(abs(surface$G)) * 10) / 10
+  pal <- colorRampPalette(c("#183958", "#91B0C5", "#F9FAF8", "#EFC885", "#994504"))(501)
+  colour <- function(v) pal[1 + round(500 * (v + lim_g) / (2 * lim_g))]
+  ramp <- seq(-lim_g, lim_g, length.out = length(pal))
+  rasterImage(as.raster(matrix(colour(ramp), nrow = 1)), 1.42, 6.52, 5.88, 6.64)
+  txt(c(1.42, 3.65, 5.88), 6.80, c("Larger natural water RD", "G = 0", "Larger pool RD"),
+      size = .94, bold = TRUE)
+  txt(seq(1.42, 5.88, length.out = 5), 6.39, num(seq(-lim_g, lim_g, length.out = 5), 2), size = .88)
+  ticks <- seq(0, 1, .25)
+  for (i in seq_along(ages)) {
+    z <- subset(surface, age_group == ages[i])
+    bound <- subset(tip, age_group == ages[i])
+    X <- function(p) c(.94, 4.10)[(i - 1) %% 2 + 1] + 2.38 * p
+    Y <- function(p) (if (i <= 2) 3.79 else .78) + 2.00 * p
+    vals <- xtabs(G ~ pB + pW, z)
+    fill <- matrix(colour(vals[nrow(vals):1, ]), nrow(vals))
+    rasterImage(as.raster(fill), X(0), Y(0), X(1), Y(1))
+    rect(X(0), Y(0), X(1), Y(1), border = slate)
+    if (is.finite(bound$pW_low)) {
+      w <- c(bound$pW_low, bound$pW_high)
+      lines(X(w), Y(bound$intercept + bound$slope * w), lwd = 2.3, col = "black")
+    }
+    if (max(vals) > 0) txt(X(.075), Y(.925), "+", size = 1.35, bold = TRUE)
+    if (min(vals) < 0) txt(X(.925), Y(.075), "−", size = 1.35, bold = TRUE,
+                           col = if (min(vals) < -0.65 * lim_g) "white" else ink)
+    txt(X(.5), Y(1) + .20, paste0(LETTERS[i], "   ", age_lab(ages[i]), " years"),
+        size = 1.05, bold = TRUE)
+    txt(X(ticks), Y(0) - .14, 100 * ticks, size = .90)
+    txt(X(0) - .08, Y(ticks), 100 * ticks, 1, .90)
+    txt(X(.5), Y(0) - .35, paste0("G from ", num(min(z$G)), " to ", num(max(z$G))), size = .95)
+  }
+  txt(3.70, .155, "White W74 deaths assigned to pools (%)", bold = TRUE)
+  text(.16, 3.25, "Black W74 deaths assigned to pools (%)", srt = 90, font = 2)
+})
+```
+
+```{r dm09-export, include=FALSE}
+main <- body_add_break(main)
+main <- para(main, "Figure legends", 14, TRUE)
+main <- para(main, paste("Figure 1. Contributions of swimming pools and natural water to Black–White differences in unintentional drowning mortality by age,", where), 12, TRUE)
+main <- para(main, paste("Filled circles indicate swimming pools and open diamonds indicate natural water. Horizontal bars show 95% confidence intervals (CIs) for the standardised rate difference (RD) between non-Hispanic Black and non-Hispanic White individuals.",
+  "The right column expresses each RD as a percentage of the total RD in the same age group. The total RD includes all five water settings.", rate_note), 11)
+main <- para(main, paste("Figure 2. Classification uncertainty in age-specific Black–White drowning rate differences and the contrast between age groups,", where), 12, TRUE)
+main <- para(main, paste("RD denotes the non-Hispanic Black minus White standardised rate difference.", g_note, delta_note,
+  "A positive ΔG indicates a shift towards a larger pool contribution relative to natural water in the younger group."), 11)
+main <- para(main, paste("Circles show the observed contrasts. Thick lines span all possible contrasts after reassignment within each race. The first row of each pair allows reassignment of unspecified drowning (W74). The second also includes other specified drowning (W73).",
+  "Capped lines add sampling uncertainty using simultaneous 95% outer limits. The dashed line marks zero. For ΔG, the outer limits combine opposite endpoints from the two age groups."), 11)
+
+supp <- body_add_break(supp)
+supp <- para(supp, paste("Figure S1. Tipping points for the redistribution of unspecified drowning deaths by race and age,", where), 12, TRUE)
+supp <- para(supp, paste("Panels A–C show the three age groups. Panel D combines ages", span(q1$ages),
+  "years. The axes give the percentages of non-Hispanic White and non-Hispanic Black deaths coded W74 assigned to swimming pools. All remaining W74 deaths go to natural water. Within each panel the race-specific allocation fractions apply uniformly across age and sex strata."), 11)
+supp <- para(supp, paste("RD denotes the standardised Black minus White rate difference per 100 000 person-years.", g_note,
+  "The solid line marks equal contributions (G = 0). Plus and minus signs identify the direction of G. Panels without a line retain the same ordering throughout the grid. The ranges show classification scenarios at the observed rates and exclude sampling error."), 11)
+pooled_tip <- subset(tip, age_group == all_age)
+if (is.finite(pooled_tip$min_gap_pp)) {
+  supp <- para(supp, sprintf("In the pooled analysis, the smallest absolute difference in allocation percentages consistent with equal contributions was %s percentage points.",
+                             num(pooled_tip$min_gap_pp, 2)), 11)
+}
+print(main, target = file.path(out, "Main_tables_and_legends.docx"))
+print(supp, target = file.path(out, "Supplementary_tables_and_legend.docx"))
+```
+
+The output folder contains Tables 1–3, Tables S1–S6 and the corresponding
+figure legends in two Word documents. Figures 1, 2 and S1 are separate
+1200 dpi JPEG files.

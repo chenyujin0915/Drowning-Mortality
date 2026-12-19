@@ -1,0 +1,94 @@
+---
+title: "Step 5. RQ1: Standardised mortality and absolute disparity decomposition"
+output: html_document
+---
+
+```{r dm05-input}
+knitr::opts_chunk$set(error = FALSE, cache = FALSE)
+clean <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+p <- subset(clean$panel, age >= 5 & age <= 19)
+s <- subset(clean$standard, age %in% p$age)
+water <- unique(clean$settings[startsWith(names(clean$settings), "W")])
+B <- 20000L
+seed <- 20261220L
+set.seed(seed)
+
+# Pool all years before calculating stratum-specific rates.
+key <- c("age", "sex")
+ref <- aggregate(us_pop ~ age + sex, s, sum)
+ref$weight <- ref$us_pop / sum(ref$us_pop)
+cells <- aggregate(p[c("person_years", water)], p[c(key, "race")], sum)
+z <- merge(cells, ref, by = key, all.x = TRUE)
+stopifnot(nrow(z) == 2L * nrow(ref), !anyNA(z), all(z$person_years > 0),
+          all(rowSums(p[water]) == p$deaths),
+          all(abs(tapply(z$weight, z$race, sum) - 1) < 1e-12))
+```
+
+## Direct standardisation and Poisson bootstrap
+
+```{r dm05-rates}
+# First row: observed counts. Remaining rows: paired bootstrap replicates.
+std_rates <- function(race_code) {
+  d <- z[z$race == race_code, ]
+  a <- 1e5 * d$weight / d$person_years
+  rates <- vapply(water, function(w) {
+    y <- d[[w]]
+    draws <- matrix(rpois(B * length(y), y), nrow = length(y))
+    c(sum(a * y), crossprod(a, draws))
+  }, numeric(B + 1L))
+  cbind(total = rowSums(rates), rates)
+}
+
+black <- std_rates("NHBA")
+white <- std_rates("NHWA")
+rd <- black - white
+stopifnot(all(is.finite(rd)), all(white > 0), all(rd[, "total"] != 0))
+rr <- black / white
+share <- 100 * rd[, water] / rd[, "total"]
+
+stopifnot(max(abs(rowSums(rd[, water]) - rd[, "total"])) < 1e-10,
+          max(abs(rowSums(share) - 100)) < 1e-8)
+```
+
+## Estimates and percentile intervals
+
+```{r dm05-summary}
+summarise_draws <- function(x) {
+  ci <- apply(x[-1, , drop = FALSE], 2, quantile,
+              probs = c(0.025, 0.975), names = FALSE)
+  data.frame(estimate = x[1, ], lower = ci[1, ], upper = ci[2, ],
+             row.names = colnames(x))
+}
+
+estimates <- lapply(list(NHBA = black, NHWA = white, RD = rd, RR = rr,
+                         contribution_pct = share), summarise_draws)
+
+# Pooled comparisons use the same replicates as the decomposition.
+combined <- rowSums(share[, c("pool", "natural")])
+contrasts <- summarise_draws(cbind(
+  pool_natural_pct = combined,
+  G_pool_minus_natural = rd[, "pool"] - rd[, "natural"]
+))
+
+rq1 <- list(estimates = estimates, contrasts = contrasts, B = B, seed = seed,
+            years = range(p$year), ages = range(p$age), standard = ref,
+            nonpositive_total = sum(rd[-1, "total"] <= 0))
+dir.create("results", showWarnings = FALSE)
+saveRDS(rq1, file.path("results", "05_rq1.rds"))
+
+format_ci <- function(x, digits) {
+  fmt <- paste0("%.", digits, "f (%.", digits, "f, %.", digits, "f)")
+  sprintf(fmt, x$estimate, x$lower, x$upper)
+}
+tab <- data.frame(
+  setting = colnames(rd),
+  NHBA = format_ci(estimates$NHBA, 3),
+  NHWA = format_ci(estimates$NHWA, 3),
+  RD = format_ci(estimates$RD, 3),
+  RR = format_ci(estimates$RR, 2),
+  contribution_pct = c(NA_character_, format_ci(estimates$contribution_pct, 1))
+)
+write.csv(tab, file.path("results", "05_rq1.csv"), row.names = FALSE, na = "")
+knitr::kable(tab)
+knitr::kable(contrasts, digits = 4)
+```

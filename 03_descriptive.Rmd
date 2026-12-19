@@ -1,0 +1,112 @@
+---
+title: "Step 3. Descriptive analysis"
+output: html_document
+---
+
+```{r dm03-input}
+knitr::opts_chunk$set(error = FALSE, cache = FALSE)
+clean <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+p <- droplevels(subset(clean$panel, age >= 5 & age <= 19))
+s <- subset(clean$standard, age %in% p$age)
+water <- unique(clean$settings[startsWith(names(clean$settings), "W")])
+outcomes <- c("deaths", water)
+scale_rate <- 1e5
+stopifnot(all(rowSums(p[water]) == p$deaths), all(p$person_years > 0))
+```
+
+## Annual counts, crude rates and water settings
+
+```{r dm03-counts}
+describe <- function(by) {
+  x <- aggregate(p[c("person_years", outcomes)], p[by], sum)
+  x$crude_rate <- scale_rate * x$deaths / x$person_years
+  # Percentages use all drowning deaths in the same row.
+  den <- ifelse(x$deaths > 0, x$deaths, NA_real_)
+  x[paste0(water, "_pct")] <- 100 * x[water] / den
+  x[do.call(order, x[by]), ]
+}
+
+p$sample <- "NHWA + NHBA"
+pooled <- describe("sample")
+annual <- describe("year")
+annual_race <- describe(c("year", "race"))
+overall <- describe("race")
+by_age <- describe(c("age_group", "race"))
+by_sex <- describe(c("sex", "race"))
+age_sex <- describe(c("age_group", "sex", "race"))
+
+# Death shares within each racial group.
+share <- function(x) {
+  total <- ave(x$deaths, x$race, FUN = sum)
+  x$death_pct <- 100 * x$deaths / ifelse(total > 0, total, NA_real_)
+  x
+}
+by_age <- share(by_age)
+by_sex <- share(by_sex)
+age_sex <- share(age_sex)
+```
+
+## Direct standardisation
+
+```{r dm03-rates}
+# Pool person-years before calculating single-age and sex-specific rates.
+key <- c("age", "sex")
+cells <- aggregate(p[c("person_years", outcomes)],
+                   p[c("race", "age_group", key)], sum)
+ref <- aggregate(us_pop ~ age + sex, s, sum)
+z <- merge(cells, ref, by = key, all.x = TRUE)
+stopifnot(nrow(z) == nrow(cells), !anyNA(z$us_pop), all(z$us_pop > 0))
+
+standardise <- function(data, by) {
+  # Renormalise national weights within each target age range.
+  group <- interaction(z[by], drop = TRUE)
+  w <- z$us_pop / ave(z$us_pop, group, FUN = sum)
+  stopifnot(all(abs(tapply(w, group, sum) - 1) < 1e-10))
+  rates <- scale_rate * z[outcomes] / z$person_years
+  x <- aggregate(rates * w, z[by], sum)
+  stopifnot(all(abs(rowSums(x[water]) - x$deaths) < 1e-10))
+  names(x)[match(outcomes, names(x))] <- paste0(outcomes, "_std")
+  out <- merge(data, x, by = by, all = TRUE)
+  stopifnot(nrow(out) == nrow(data), !anyNA(out$deaths_std))
+  out[do.call(order, out[by]), ]
+}
+
+overall <- standardise(overall, "race")
+age_key <- c("age_group", "race")
+by_age <- standardise(by_age, age_key)
+```
+
+## Reconciliation and export
+
+```{r dm03-output}
+desc <- list(pooled = pooled, overall = overall, by_age = by_age, by_sex = by_sex,
+             age_sex = age_sex, annual = annual, annual_race = annual_race)
+
+cols <- c("person_years", outcomes)
+expected <- colSums(p[cols])
+for (x in desc) {
+  stopifnot(all(colSums(x[cols]) == expected),
+            all(abs(rowSums(x[x$deaths > 0, paste0(water, "_pct")]) - 100) < 1e-8))
+}
+idx <- match(annual$year, clean$flow$year)
+stopifnot(!anyNA(idx), all(annual$deaths == clean$flow$main[idx]))
+
+dir.create("results", showWarnings = FALSE)
+saveRDS(desc, file.path("results", "03_descriptive.rds"))
+
+display_table <- function(x, cols) {
+  out <- x[cols]
+  num <- vapply(out, is.numeric, logical(1))
+  out[num] <- lapply(out[num], round, digits = 3)
+  print(out, row.names = FALSE)
+}
+metrics <- c("deaths", "person_years", "crude_rate", "deaths_std")
+display_table(pooled, c("sample", "deaths", "person_years", "crude_rate", "unspecified_pct"))
+display_table(overall, c("race", metrics, "unspecified_pct", "unspecified_std"))
+display_table(by_age, c(age_key, metrics, "death_pct"))
+display_table(by_sex, c("sex", "race", "deaths", "death_pct", "person_years", "crude_rate"))
+display_table(overall, c("race", water))
+display_table(overall, c("race", paste0(water, "_pct")))
+display_table(annual, c("year", "deaths", water, "unspecified_pct"))
+display_table(annual_race, c("year", "race", "deaths", "unspecified", "unspecified_pct"))
+```

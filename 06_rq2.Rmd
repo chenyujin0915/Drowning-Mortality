@@ -1,0 +1,126 @@
+---
+title: "Step 6. RQ2: Age-specific contributions and heterogeneity"
+output: html_document
+---
+
+```{r dm06-input}
+knitr::opts_chunk$set(error = FALSE, cache = FALSE)
+clean <- readRDS(file.path("data", "clean", "drowning_clean.rds"))
+p <- droplevels(subset(clean$panel, age >= 5 & age <= 19))
+s <- subset(clean$standard, age %in% p$age)
+water <- unique(clean$settings[startsWith(names(clean$settings), "W")])
+bands <- levels(p$age_group)
+B <- 20000L
+seed <- 20261220L
+set.seed(seed)
+
+key <- c("age", "sex")
+ref <- aggregate(us_pop ~ age + sex, s, sum)
+cells <- aggregate(p[c("person_years", water)], p[c(key, "race", "age_group")], sum)
+z <- merge(cells, ref, by = key, all.x = TRUE)
+stopifnot(!anyNA(z), all(z$person_years > 0), all(z$us_pop > 0),
+          all(rowSums(p[water]) == p$deaths), all(table(z$age, z$sex, z$race) == 1L),
+          identical(bands, c("5-9", "10-14", "15-19")))
+```
+
+## Direct standardisation and joint Poisson draws
+
+```{r dm06-rates}
+# Keep the Step 5 draw order and normalise weights within each age band.
+std_rates <- function(code) {
+  d <- z[z$race == code, ]
+  w <- d$us_pop / ave(d$us_pop, d$age_group, FUN = sum)
+  A <- model.matrix(~ 0 + age_group, d) * (1e5 * w / d$person_years)
+  stopifnot(all(abs(tapply(w, d$age_group, sum) - 1) < 1e-12))
+  rates <- lapply(water, function(k) {
+    y <- d[[k]]
+    sim <- matrix(rpois(B * length(y), y), nrow = length(y))
+    crossprod(cbind(y, sim), A)
+  })
+  names(rates) <- water
+  lapply(seq_along(bands), function(j) {
+    r <- vapply(rates, function(x) x[, j], numeric(B + 1L))
+    cbind(total = rowSums(r), r)
+  })
+}
+black <- std_rates("NHBA")
+white <- std_rates("NHWA")
+```
+
+## Age-specific decomposition
+
+```{r dm06-estimates}
+# Row one contains observed estimates. Keep positive infinity in RR quantiles.
+interval <- function(x) {
+  draws <- x[-1]
+  ci <- if (anyNA(draws)) c(NA_real_, NA_real_) else
+    quantile(draws, c(0.025, 0.975), names = FALSE)
+  c(estimate = unname(x[1]), lower = ci[1], upper = ci[2])
+}
+
+decompose_age <- function(b, w, band) {
+  rd <- b - w
+  stopifnot(all(rd[, "total"] != 0),
+            max(abs(rowSums(rd[, water]) - rd[, "total"])) < 1e-10)
+  share <- 100 * rd[, water] / rd[, "total"]
+  stopifnot(max(abs(rowSums(share) - 100)) < 1e-8)
+  measures <- list(NHBA = b, NHWA = w, RD = rd, RR = b / w, contribution_pct = share)
+  tbl <- lapply(names(measures), function(nm) {
+    x <- measures[[nm]]
+    data.frame(age_group = band, setting = colnames(x), metric = nm,
+               t(apply(x, 2, interval)), row.names = NULL)
+  })
+  list(table = do.call(rbind, tbl), G = rd[, "pool"] - rd[, "natural"],
+       zero_white = colSums(w[-1, ] == 0),
+       zero_both = colSums(w[-1, ] == 0 & b[-1, ] == 0))
+}
+
+res <- Map(decompose_age, black, white, bands)
+estimates <- do.call(rbind, lapply(res, "[[", "table"))
+G <- vapply(res, "[[", numeric(B + 1L), "G")
+colnames(G) <- bands
+```
+
+## Age contrasts and Wald test
+
+```{r dm06-wald}
+delta <- G[, "5-9"] - G[, "15-19"]
+contrasts <- t(apply(cbind(G, delta_G = delta), 2, interval))
+V <- cov(G[-1, ])
+C <- diff(diag(ncol(G)))
+h <- C %*% G[1, ]
+S <- C %*% V %*% t(C)
+stopifnot(all(is.finite(G)), qr(S)$rank == nrow(C))
+W <- drop(crossprod(h, solve(S, h)))
+wald <- data.frame(chi_sq = W, df = nrow(C), p_value = pchisq(W, nrow(C), lower.tail = FALSE))
+```
+
+## Export
+
+```{r dm06-output}
+zero_counts <- function(nm) {
+  x <- do.call(rbind, lapply(res, "[[", nm))
+  rownames(x) <- bands
+  x
+}
+rq2 <- list(estimates = estimates, contrasts = contrasts, wald = wald,
+            covariance = V, zero_white = zero_counts("zero_white"),
+            zero_both = zero_counts("zero_both"), B = B, seed = seed)
+dir.create("results", showWarnings = FALSE)
+saveRDS(rq2, file.path("results", "06_rq2.rds"))
+
+summary_rows <- data.frame(age_group = c(bands, "5-9 vs 15-19"),
+                            setting = "pool - natural", metric = c(rep("G", length(bands)), "delta_G"),
+                            contrasts, row.names = NULL)
+out <- rbind(estimates, summary_rows)
+out$age_group <- paste(out$age_group, "years")
+out$df <- out$p_value <- NA_real_
+out[nrow(out) + 1L, ] <- list("All age bands", "pool - natural", "Wald chi-square",
+                             W, NA, NA, wald$df, wald$p_value)
+write.csv(out, file.path("results", "06_rq2.csv"), row.names = FALSE, na = "")
+knitr::kable(subset(estimates, metric %in% c("RD", "contribution_pct")), digits = 4)
+knitr::kable(contrasts, digits = 4)
+print(wald, row.names = FALSE)
+print(rq2$zero_white)
+print(rq2$zero_both)
+```
